@@ -23,8 +23,8 @@ import java.util.Locale;
  * Retarget per app: LOG_DIR and TAG.
  */
 public class Logger {
-    public static final String TAG = "INTVL";
-    public static final String LOG_DIR = "INTVL";
+    public static final String TAG = "ASTRO";
+    public static final String LOG_DIR = "ASTROSESSION";
 
     /**
      * The debug gate (0.3.1): OFF - the production log keeps only the

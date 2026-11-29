@@ -1,6 +1,12 @@
 # Intervalometer — development notes
 
-Engineering companion to the project `README.md`: camera and platform
+> **Historical upstream document.** These notes describe the A7 II-tested
+> Intervalometer through v0.4.0j. Names such as `INTVL`, the unlimited count,
+> and version history below refer to the upstream app, not the current Astro
+> Session behavior. Astro Session targets API 10 semantics; the upstream camera
+> runtime itself reported Android 4.1.2 / API 16.
+
+Engineering companion to the original project README: camera and platform
 facts, the Sony Scalar SDK surface as verified against the compiled stubs,
 the session log format, and the full one-line-per-version history. Open
 work lives in `roadmap.md` (kept local, untracked). Latest shipped:

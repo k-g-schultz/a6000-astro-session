@@ -15,7 +15,7 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = 'Intervalometer'
+rootProject.name = 'AstroSession'
 
 include ':app'
 // OpenMemories-Framework (framework + stubs) is vendored under third_party/,
