@@ -7,13 +7,14 @@ android {
     compileSdk 34
 
     defaultConfig {
-        applicationId 'com.jpc.intervalometer'
-        // Sony camera firmware is Android 4.1.2 (per on-camera log, ScalarA);
-        // min/target stay at API 10 - works fine, no AndroidX
+        applicationId 'com.kgschultz.astrosession'
+        // Upstream camera logs report an Android 4.1.2 (API 16) runtime.
+        // min/target intentionally stay at API 10 for the PMCA app behavior;
+        // the target value is not a claim that the firmware itself is API 10.
         minSdkVersion 10
         targetSdkVersion 10
-        versionCode 33
-        versionName '0.4.0j'
+        versionCode 1
+        versionName '0.1.0-alpha.1'
     }
 
     buildTypes {
@@ -26,7 +27,7 @@ android {
     // (e.g. Intervalometer-0.1.1.apk instead of app-debug.apk)
     applicationVariants.all { variant ->
         variant.outputs.all {
-            outputFileName = "Intervalometer-${variant.versionName}.apk"
+            outputFileName = "AstroSession-${variant.versionName}.apk"
         }
     }
 
@@ -36,8 +37,9 @@ android {
     }
 
     lint {
-        abortOnError false
-        checkReleaseBuilds false
+        abortOnError true
+        checkReleaseBuilds true
+        lintConfig file('lint.xml')
     }
 }
 
@@ -45,4 +47,5 @@ dependencies {
     implementation project(':framework')
     // Sony Scalar stubs are provided by the camera firmware at runtime
     compileOnly project(':stubs')
+    testImplementation 'junit:junit:4.13.2'
 }

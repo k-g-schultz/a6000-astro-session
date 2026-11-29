@@ -22,9 +22,8 @@ import android.content.SharedPreferences;
  * only SELECTS it, nothing edits in place anymore. ENTER on it opens the
  * activity's full-screen value editor (h/m/s units for the interval, a
  * four-digit wheel for the count) and the confirmed value persists here.
- * The count's CUSTOM sits before "all" (custom, then unlimited last), which
- * re-points the old indices - the count persists under a fresh key
- * ("countSlot2"), the same one-time-reset pattern the 0.2.11 rework used.
+ * Astro Session requires a finite light count, so CUSTOM is the final slot;
+ * the old intervalometer's unlimited "all" entry is deliberately omitted.
  * The long exposure is the same idea taken further (0.2.7 UX, 0.4.0f
  * rework): the timed range is the camera's own stock list, and the single
  * app-side value at the Bulb position is always custom - 5 s to 59 min
@@ -32,29 +31,27 @@ import android.content.SharedPreferences;
  * slot. The 0.4.0 in-place stepping + 5 s floor handshake is gone: it
  * entangled the duration with the border crossing (see DEVNOTES).
  *
- * 0.2.11 - count rework: the old {10, 60, all} list becomes a 5-shot-step
- * ladder 5..600 ending in unlimited ("all"). Same wrap-around stepping as
- * the other fields; the engine treats <= 0 as unlimited. The old indices
- * would silently re-point under the new list, so the slot persists under a
- * fresh key ("countSlot") - one-time reset to the 60-shot default on the
- * first 0.2.11 launch.
+ * The original intervalometer used a 5..600 ladder followed by unlimited.
+ * Astro Session keeps the 5..600 ladder and CUSTOM slot but omits unlimited:
+ * the light batch must have a known target before calibration frames begin.
  */
 public class IntervalConfig {
     /** Config choices are discrete lists - no typing on a 4-key camera. */
     private static final int[] INTERVALS_S = {2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600};
-    // 0.2.11 ladder, reworked 0.4.0c: 5..600 in 5-shot steps, then CUSTOM
-    // (sentinel 0 - the value lives in customCount), then unlimited (-1).
-    private static final int[] COUNTS = new int[122];
+    // 5..600 in 5-shot steps, then CUSTOM (sentinel 0). Guided sessions need
+    // a finite end so they can verify every light before advancing to darks.
+    private static final int[] COUNTS = new int[121];
     static {
         for (int i = 0; i < 120; i++)
             COUNTS[i] = 5 * (i + 1);
         COUNTS[120] = 0;  // CUSTOM slot - ENTER opens the digit editor
-        COUNTS[121] = -1; // unlimited - the engine runs until stopped (shotCount <= 0)
     }
     private static final int[] DELAYS_S = {0, 2, 5, 10};
+    private static final int[] DARK_COUNTS = {0, 5, 10, 15, 20, 30, 40, 50, 60, 100};
     private static final int DEF_INTERVAL = 4; // 30 s - the Phase 1 gate value
     private static final int DEF_COUNT = 11;   // 60 shots = 30 min @ 30 s
     private static final int DEF_DELAY = 0;
+    private static final int DEF_DARK_COUNT = 4; // 20 dark frames
     // 0.4.0c: the h/m/s editor reaches 99:59:59 - the cap follows (was 3600).
     private static final int INTERVAL_CUSTOM_DEF = 45, INTERVAL_CUSTOM_MIN = 2, INTERVAL_CUSTOM_MAX = 359999;
     // the CUSTOM shot count (0.4.0c): four digits, 1-9999
@@ -71,6 +68,7 @@ public class IntervalConfig {
     private int intervalIdx = DEF_INTERVAL;
     private int countIdx = DEF_COUNT;
     private int delayIdx = DEF_DELAY;
+    private int darkCountIdx = DEF_DARK_COUNT;
     private int customIntervalS = INTERVAL_CUSTOM_DEF;
     private int customCount = COUNT_CUSTOM_DEF;
     private int customBulbS = BULB_CUSTOM_DEF;
@@ -97,11 +95,11 @@ public class IntervalConfig {
         // can't silently select a different count (the lists-grow-at-the-end
         // rule covers appends, not deliberate reworks). A missing key lands on
         // DEF_COUNT (60); a corrupt one clamps to slot 0 (5 shots) - both safe.
-        // 0.4.0c: the CUSTOM count moved before "all" (an index shift) - the
-        // count persists under a fresh key ("countSlot2"), one-time reset to
-        // the 60-shot default on the first 0.4.0c launch (0.2.11's pattern).
-        countIdx = clampIdx(prefs.getInt("countSlot2", DEF_COUNT), COUNTS.length);
+        // Fresh key: the upstream intervalometer also had an unlimited slot;
+        // Astro Session removes it rather than silently remapping that index.
+        countIdx = clampIdx(prefs.getInt("lightCountSlot", DEF_COUNT), COUNTS.length);
         delayIdx = clampIdx(prefs.getInt("delayIdx", DEF_DELAY), DELAYS_S.length);
+        darkCountIdx = clampIdx(prefs.getInt("darkCountIdx", DEF_DARK_COUNT), DARK_COUNTS.length);
         customIntervalS = clampInt(prefs.getInt("customIntervalS", INTERVAL_CUSTOM_DEF),
                 INTERVAL_CUSTOM_MIN, INTERVAL_CUSTOM_MAX);
         customCount = clampInt(prefs.getInt("customCount", COUNT_CUSTOM_DEF),
@@ -110,8 +108,8 @@ public class IntervalConfig {
                 BULB_CUSTOM_MIN, BULB_CUSTOM_MAX);
         pwr = prefs.getBoolean("pwr", false);
         debugLog = readDebugLog(prefs);
-        Logger.info("config loaded: interval " + intervalStr() + ", count " + countStr()
-                + ", delay " + delayStr() + ", long exposure " + bulbStr()
+        Logger.info("config loaded: interval " + intervalStr() + ", lights " + countStr()
+                + ", darks " + darkCountStr() + ", delay " + delayStr() + ", long exposure " + bulbStr()
                 + ", power saving " + pwrStr() + ", debug log " + debugLogStr());
     }
 
@@ -119,9 +117,10 @@ public class IntervalConfig {
     public void save() {
         SharedPreferences.Editor e = prefs.edit();
         e.putInt("intervalIdx", intervalIdx);
-        e.putInt("countSlot2", countIdx); // fresh key with the 0.4.0c CUSTOM-count rework (see load)
+        e.putInt("lightCountSlot", countIdx);
         e.putInt("customCount", customCount);
         e.putInt("delayIdx", delayIdx);
+        e.putInt("darkCountIdx", darkCountIdx);
         e.putInt("customIntervalS", customIntervalS);
         e.putInt("customBulbS", customBulbS);
         e.putBoolean("pwr", pwr);
@@ -155,6 +154,10 @@ public class IntervalConfig {
         delayIdx = wrap(delayIdx + dir, DELAYS_S.length);
     }
 
+    public void adjustDarkCount(int dir) {
+        darkCountIdx = nextDarkCountSlot(darkCountIdx, dir);
+    }
+
     /** 0.3.0: PWR field toggle - direction is irrelevant on an ON/OFF choice. */
     public void adjustPwr() {
         pwr = !pwr;
@@ -183,10 +186,15 @@ public class IntervalConfig {
         return DELAYS_S[delayIdx];
     }
 
-    /** Shots per run: the ladder value, the CUSTOM count, or -1 = unlimited. */
+    /** Finite light frames per session: a ladder value or the CUSTOM count. */
     public int shotCount() {
         int v = COUNTS[countIdx];
         return v == 0 ? customCount : v;
+    }
+
+    /** Dark calibration frames after the light run; 0 disables the dark stage. */
+    public int darkCount() {
+        return darkCountForSlot(darkCountIdx);
     }
 
     /** True while the interval selection sits on the CUSTOM slot (ENTER opens the h/m/s editor). */
@@ -257,7 +265,12 @@ public class IntervalConfig {
 
     public String countStr() {
         int v = COUNTS[countIdx];
-        return v > 0 ? String.valueOf(v) : v == 0 ? String.valueOf(customCount) : "all";
+        return v > 0 ? String.valueOf(v) : String.valueOf(customCount);
+    }
+
+    public String darkCountStr() {
+        int count = darkCount();
+        return count == 0 ? "OFF" : String.valueOf(count);
     }
 
     public String delayStr() {
@@ -338,6 +351,15 @@ public class IntervalConfig {
 
     private static int clampInt(int v, int min, int max) {
         return v < min ? min : Math.min(max, v);
+    }
+
+    static int darkCountForSlot(int slot) {
+        return slot >= 0 && slot < DARK_COUNTS.length ? DARK_COUNTS[slot] : 0;
+    }
+
+    static int nextDarkCountSlot(int slot, int dir) {
+        int safe = slot >= 0 && slot < DARK_COUNTS.length ? slot : 0;
+        return wrap(safe + (dir < 0 ? -1 : 1), DARK_COUNTS.length);
     }
 
     private static int wrap(int i, int n) {

@@ -21,16 +21,17 @@ import java.io.FileReader;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
- * Intervalometer main activity (Phase 1): config screen + fixed-grid runs.
+ * Astro Session activity: guided light and dark batches on the fixed-grid engine.
  *
  * Live view is PMCADemo's CameraActivity pattern: the firmware HAL renders
  * straight into the SurfaceView (CameraEx.open -> getNormalCamera()
  * .setPreviewDisplay -> startPreview). The app never touches preview bytes -
  * no decode, no pixel access, no NDK.
  *
- * Keys (0.4.0 dropdown menu): a tab bar across the top - RUN PLAN, EXPOSURE,
+ * Keys: a tab bar across the top - SESSION, EXPOSURE,
  * SINGLE SHOT, SETTINGS - LEFT/RIGHT pick the category, DOWN opens its items
  * and walks them, LEFT/RIGHT adjust the selected item, UP backs out to the
  * tabs. The open menu auto-collapses to the bare tab bar after a short idle,
@@ -84,12 +85,12 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
     // out to the tabs. The open menu auto-collapses to the bare tab bar after
     // MENU_IDLE_MS of key silence, so the live view stays clear for framing
     // and focus; any config key press re-opens it (menuTouch).
-    private int catSel;       // 0 RUN PLAN, 1 EXPOSURE, 2 SINGLE SHOT, 3 SETTINGS
+    private int catSel;       // 0 SESSION, 1 EXPOSURE, 2 SINGLE SHOT, 3 SETTINGS
     private int itemSel = -1; // -1 = tab level, else index into CAT_FIELDS[catSel]
     private boolean expanded = true; // the category's sub-menu is on screen
     // Item -> legacy field id: hint()/HELP[]/adjust() keep their 0.2.x
     // indices. 9 is VERSION, a display-only pseudo-field.
-    private static final int[][] CAT_FIELDS = {{0, 2, 3}, {1, 4, 5}, {6}, {7, 8, 9}};
+    private static final int[][] CAT_FIELDS = {{0, 2, 14, 3}, {1, 4, 5}, {6}, {7, 8, 9}};
     // 0.4.0 - help cards: hold ENTER on any item (or tab) for a full-screen
     // card (what it does, its range, its gotcha); any key closes it and
     // that press's release stays inert (helpGate/helpUpGate).
@@ -213,6 +214,12 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
 
     // run state
     private IntervalEngine engine;
+    private AstroSessionWorkflow session;
+    private int runTargetShots;
+    private String runFrameLabel = "LIGHTS";
+    private boolean pausing;
+    private boolean sessionProtectionActive;
+    private boolean focusReleaseSwallow;
     private volatile boolean summaryShown;
     /** Run over, summary not printed yet - the write-hold gap owns the keys (0.2.7). */
     private volatile boolean runEnding;
@@ -274,7 +281,18 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
     private static final long SUMMARY_DELAY_MS = 4000; // last store lands ~3 s after run end; wait for it
     private static final long INFLIGHT_CAP_MS = 90000; // timed shots: give up on a capture that never stores
     private static final long WATCH_MARGIN_MS = 30000; // bulb shots: store + slack after the exposure ends
+    private static final long STALE_STORE_QUARANTINE_MS = 30000;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final CaptureFence captureFence = new CaptureFence();
+    private final Runnable apoHeartbeat = new Runnable() {
+        @Override
+        public void run() {
+            if (!sessionProtectionActive)
+                return;
+            apoOff();
+            handler.postDelayed(this, APO_REFRESH_MS / 2);
+        }
+    };
     private Runnable summaryTask; // set per finished run, cancelled on pause
     private long summaryDeadline; // elapsedRealtime until which the summary waits out the last capture
     private final Runnable shutterRelease = new Runnable() {
@@ -333,9 +351,12 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
         @Override
         public void run() {
             if (stillT0 != 0) {
+                long now = SystemClock.elapsedRealtime();
+                captureFence.abandon(now, STALE_STORE_QUARANTINE_MS);
                 stillT0 = 0;
                 Logger.info("capture still in flight after " + (inFlightCapMs / 1000)
-                        + " s - giving up on it (not stored)");
+                        + " s - giving up on it; late stores fenced for "
+                        + (STALE_STORE_QUARANTINE_MS / 1000) + " s");
             }
         }
     };
@@ -356,13 +377,19 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
         if (camera == null)
             return false;
         boolean bulb = bulbShotMs > 0;
+        long startedAt = SystemClock.elapsedRealtime();
+        if (!captureFence.canCapture(startedAt)) {
+            Logger.info("capture held: waiting for the active/abandoned store fence");
+            return false;
+        }
+        long captureGeneration = captureFence.beginCapture(startedAt);
         try {
             // PWR runs (G2): takePicture must fire with the preview still dead -
             // restarting it between shots would erase the mode's savings. Normal
             // runs keep the safety net (takePicture needs a live preview).
             if (!powerRun || !POWER_SKIP_RESUME)
                 resumePreview();
-            stillT0 = SystemClock.elapsedRealtime();
+            stillT0 = startedAt;
             inFlightCapMs = bulb ? bulbShotMs + WATCH_MARGIN_MS : INFLIGHT_CAP_MS;
             camera.getNormalCamera().takePicture(null, null, null);
             if (bulb) {
@@ -376,6 +403,7 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
             handler.postDelayed(inFlightCap, inFlightCapMs); // never-storing capture watchdog
             return true;
         } catch (Throwable t) {
+            captureFence.reject(captureGeneration);
             stillT0 = 0;
             handler.removeCallbacks(shutterRelease);
             handler.removeCallbacks(bulbRelease);
@@ -416,7 +444,8 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
 
         @Override
         public boolean canShoot() {
-            return stillT0 == 0; // engine holds slots while a capture is in flight
+            long now = SystemClock.elapsedRealtime();
+            return stillT0 == 0 && captureFence.canCapture(now);
         }
 
         @Override
@@ -429,58 +458,77 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
             runElapsedMs = elapsedMs;
             if (powerRun)
                 return; // PWR: panel dark, HUD paints only on wake - no per-tick setLines at all
-            int planShots = config.shotCount();
-            String plan = planShots > 0 ? "/" + planShots : "/all"; // unlimited runs show the target word
-            String status = "shot " + shotsFired + plan + " | next " + IntervalEngine.mmss(nextShotInMs)
+            String plan = "/" + runTargetShots;
+            String status = runFrameLabel.toLowerCase(Locale.US) + " " + shotsFired + plan
+                    + " | next " + IntervalEngine.mmss(nextShotInMs)
                     + " | +" + IntervalEngine.mmss(elapsedMs)
                     + (bulbShotMs > 0 ? " | Bulb " + (bulbShotMs / 1000) + " s" : "");
             if (engine.isHolding()) // interval shorter than the write time - the slot waits for the store
                 overlayView.setLines(new String[]{
-                        "Intervalometer v" + version + " - RUNNING",
+                        "Astro Session v" + version + " - " + runFrameLabel,
                         status,
-                        "camera busy - shot " + (shotsFired + 1) + " waits (write in flight)"});
+                        "camera busy - frame " + (shotsFired + 1) + " waits (write in flight)"});
             else
                 overlayView.setLines(new String[]{
-                        "Intervalometer v" + version + " - RUNNING", status});
+                        "Astro Session v" + version + " - " + runFrameLabel, status});
         }
 
         @Override
-        public void onFinished(int reason, int shotsFired, long elapsedMs, int lateShots) {
+        public void onFinished(final int reason, final int shotsFired, final long elapsedMs,
+                               final int lateShots) {
             runEnding = true; // the engine is done - the gap until the summary owns the keys
-            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-            apoRestore();
-            if (powerRun)
-                powerEnd(); // panel back to the pre-run display BEFORE the summary prints (0.3.0)
-            overlayView.setLines(new String[]{ // replace the stale RUNNING HUD right away
-                    "Intervalometer v" + version + " - FINISHING",
-                    "waiting for the last write"});
-            // The last shot's JPEG lands ~3 s after the run ends - hold the summary
-            // until it does, or "stored N of N" undercounts by one (0.2.2 printed
-            // "9 of 10" and the tenth store arrived seconds later).
+            if (powerRun) {
+                boolean captureStillInFlight = stillT0 != 0;
+                powerEnd(); // makes the scheduled shutter release restart preview
+                if (!captureStillInFlight && !pausing)
+                    resumePreview(); // delay/rejection abort: no release callback remains to do it
+            }
+            if (pausing) {
+                runEnding = false;
+                return; // onPause performs synchronous abort accounting and teardown
+            }
+            overlayView.setLines(new String[]{
+                    "Astro Session v" + version + " - " + runFrameLabel + " FINISHING",
+                    "waiting for the last card write"});
+            // The last image lands after the engine reaches its final grid slot.
+            // Hold the result until that store completes or the watchdog cap expires.
             summaryTask = new Runnable() {
                 @Override
                 public void run() {
-                    // A long exposure can still be in flight at run end - hold
-                    // the summary until its store lands or the cap expires, or
-                    // "stored N of N" lies (0.2.3 printed "1 of 10"; the second
-                    // store arrived 21 s later).
                     if (stillT0 != 0 && SystemClock.elapsedRealtime() < summaryDeadline) {
                         handler.postDelayed(summaryTask, 1000);
                         return;
                     }
+                    summaryTask = null;
                     summaryShown = true;
                     runEnding = false;
-                    Logger.info("stored " + stored + " of " + shotsFired + " fired" + capStats());
-                    overlayView.setLines(new String[]{
-                            IntervalEngine.reasonName(reason).toUpperCase() + ": " + shotsFired
-                                    + " shots in " + IntervalEngine.mmss(elapsedMs) + " (late " + lateShots + ")",
-                            "stored " + stored + "/" + shotsFired + capStats(),
-                            "S2 config | trash exit"});
+                    Logger.info(runFrameLabel.toLowerCase(Locale.US) + ": stored " + stored + " of "
+                            + shotsFired + " fired" + capStats());
+                    session.finishRun(reason == IntervalEngine.REASON_DONE, shotsFired, stored);
+                    if (session.phase() == AstroSessionWorkflow.Phase.DARKS_PROMPT) {
+                        overlayView.setLines(new String[]{
+                                "LIGHTS COMPLETE: " + stored + "/" + shotsFired + " stored",
+                                "cap the lens - keep ISO, exposure and focus",
+                                "S2 starts " + config.darkCount() + " darks | trash exits"});
+                    } else if (session.phase() == AstroSessionWorkflow.Phase.COMPLETE) {
+                        releaseSessionProtection();
+                        overlayView.setLines(new String[]{
+                                "ASTRO SESSION COMPLETE",
+                                "lights " + session.lightFramesStored() + "/" + session.lightFramesFired()
+                                        + " | darks " + session.darkFramesStored() + "/" + session.darkFramesFired(),
+                                "stored " + session.totalFramesStored() + " total | S2 config | trash exit"});
+                    } else {
+                        releaseSessionProtection();
+                        String outcome = session.phase() == AstroSessionWorkflow.Phase.FAILED
+                                ? "INCOMPLETE" : "ABORTED";
+                        overlayView.setLines(new String[]{
+                                "SESSION " + outcome,
+                                runFrameLabel.toLowerCase(Locale.US) + " stored " + stored + "/" + shotsFired
+                                        + " (expected " + runTargetShots + ") | late " + lateShots,
+                                "S2 config | trash exit"});
+                    }
                 }
             };
-            // Bulb: the last exposure can outlive the run by its whole duration -
-            // scale the wait instead of the fixed 90 s (0.2.4 kept the fixed cap
-            // and would have printed the summary mid-exposure).
             summaryDeadline = SystemClock.elapsedRealtime()
                     + (bulbShotMs > 0 ? bulbShotMs + WATCH_MARGIN_MS : INFLIGHT_CAP_MS);
             handler.postDelayed(summaryTask, SUMMARY_DELAY_MS);
@@ -569,26 +617,47 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
         // app restarts), NOT a status.
         camera.setStoreImageCompleteListener(new CameraEx.StoreImageCompleteListener() {
             @Override
-            public void onDone(int result, CameraEx.StoreImageInfo info, CameraEx cam) {
-                String f = info == null ? "null"
-                        : info.DirectoryName + "/" + info.FileName + " (FileNo " + info.FileNo + ")";
-                long ms = stillT0 == 0 ? -1 : SystemClock.elapsedRealtime() - stillT0;
-                stillT0 = 0;
-                if (info != null)
-                    lastStoredFile = new File(info.DirectoryName, info.FileName); // wake-HUD storage estimate input
-                Logger.info("still: storeImage done - seq " + result + ", " + ms + " ms, " + f
-                        + ", battery " + batteryPercent() + "% - file untouched"); // 0.3.0: per-shot battery
-                if (ms >= 0) { // any store with an in-flight stillT0 belongs to a fired shot - the last one lands AFTER run end
-                    handler.removeCallbacks(inFlightCap); // stored normally - disarm the watchdog
-                    stored++;
-                    capSum += ms;
-                    capN++;
-                    if (ms > capMax)
-                        capMax = ms;
-                }
-                if (summaryShown) // landed after the summary printed - log the corrected count
-                    Logger.info("late store after summary: stored count now " + stored);
-                // no preview restart here - shutterRelease owns the release + restart
+            public void onDone(final int result, CameraEx.StoreImageInfo info, CameraEx cam) {
+                final String directory = info == null ? null : info.DirectoryName;
+                final String filename = info == null ? null : info.FileName;
+                final int fileNo = info == null ? -1 : info.FileNo;
+                final long completedAt = SystemClock.elapsedRealtime();
+                final CaptureFence.CallbackToken callback = captureFence.snapshotCallback(result);
+                // Sony may invoke this listener off the main looper. Snapshot the
+                // capture/batch generation there, then validate and mutate only on
+                // the main looper with summaryTask.
+                handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!captureFence.accepts(callback)) {
+                            Logger.info("still: ignored stale/duplicate store callback - seq " + result);
+                            return;
+                        }
+                        long startedAt = stillT0;
+                        if (startedAt == 0) {
+                            captureFence.abandon(completedAt, STALE_STORE_QUARANTINE_MS);
+                            Logger.error("still: active callback had no capture timestamp - seq " + result);
+                            return;
+                        }
+                        long ms = completedAt - startedAt;
+                        String f = directory == null ? "null"
+                                : directory + "/" + filename + " (FileNo " + fileNo + ")";
+                        if (directory != null)
+                            lastStoredFile = new File(directory, filename);
+                        Logger.info("still: storeImage done - seq " + result + ", " + ms + " ms, " + f
+                                + ", battery " + batteryPercent() + "% - file untouched");
+                        handler.removeCallbacks(inFlightCap);
+                        stored++;
+                        capSum += ms;
+                        capN++;
+                        if (ms > capMax)
+                            capMax = ms;
+                        captureFence.complete(callback);
+                        stillT0 = 0; // volatile publish: counters above are now safe for summaryTask
+                        if (summaryShown)
+                            Logger.info("late store after summary: stored count now " + stored);
+                    }
+                });
             }
         });
 
@@ -742,34 +811,59 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
 
     @Override
     protected void onPause() {
+        pausing = true;
+        requestSessionAbort();
         if (engine != null && engine.isRunning())
-            engine.stop(IntervalEngine.REASON_ABORTED); // leaving = run over
+            engine.stop(IntervalEngine.REASON_ABORTED);
+        cancelActiveCapture(false, "pause");
         handler.removeCallbacks(shutterRelease);
         handler.removeCallbacks(bulbRelease);
         handler.removeCallbacks(inFlightCap);
         handler.removeCallbacks(apertureUnlockRestore);
-        handler.removeCallbacks(bulbExitConfirm); // drop any unconfirmed-breakover self-checks
+        handler.removeCallbacks(bulbExitConfirm);
         handler.removeCallbacks(bulbEnterConfirm);
+        handler.removeCallbacks(menuCollapse);
+        handler.removeCallbacks(helpShow);
         if (summaryTask != null) {
             handler.removeCallbacks(summaryTask);
             summaryTask = null;
         }
-        runEnding = false; // no summary will print after a pause - never leave the keys gated
-        s2Exempt = false; // fresh keys after a pause
-        editorMode = EDIT_NONE; // fresh config screen too - never resume into the editor
+        if (session != null && session.isCapturing()) {
+            int fired = Math.max(shotsTaken, stored);
+            session.finishRun(false, fired, stored);
+            Logger.info("pause: active " + runFrameLabel.toLowerCase(Locale.US)
+                    + " batch marked aborted at " + stored + "/" + fired + " stored");
+        }
+        releaseSessionProtection();
+        runEnding = false;
+        summaryShown = false;
+        s2Exempt = false;
+        enterHeld = false;
+        helpMode = false;
+        helpUpSwallow = false;
+        editorMode = EDIT_NONE;
         editorUpSwallow = false;
-        powerRun = false; // engine.stop above already restored the display (powerEnd in onFinished)
+        bulbExitPendingAt = 0;
+        bulbEnterPendingAt = 0;
+        if (powerRun)
+            powerEnd();
+        powerRun = false;
         powerAwake = false;
         wakePress = false;
+        focusReleaseSwallow = false;
         handler.removeCallbacks(powerSleep);
+        engine = null;
+        session = null;
+        showConfig();
         surfaceHolder.removeCallback(this);
         stopPreview();
         if (camera != null) {
-            irisRestore(); // never leave shooting-preview=iris_ss_iso_aeunlock armed past the session
+            irisRestore();
             camera.release();
             camera = null;
             Logger.info("camera released");
         }
+        pausing = false;
         super.onPause();
     }
 
@@ -895,7 +989,7 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
     private void showConfig() {
         List<OverlayView.Row> rows = new ArrayList<>();
         rows.add(new OverlayView.Row(new OverlayView.Part[]{
-                new OverlayView.Part("RUN PLAN", OverlayView.COL_A, tabStyle(0)),
+                new OverlayView.Part("SESSION", OverlayView.COL_A, tabStyle(0)),
                 new OverlayView.Part("EXPOSURE", OverlayView.COL_FLOW, tabStyle(1)),
                 new OverlayView.Part("SINGLE SHOT", OverlayView.COL_FLOW, tabStyle(2)),
                 new OverlayView.Part("SETTINGS", OverlayView.COL_FLOW, tabStyle(3))}));
@@ -906,13 +1000,19 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
             for (int i = 0; i < fields.length; i++)
                 rows.add(new OverlayView.Row(new OverlayView.Part[]{
                         new OverlayView.Part(itemText(fields[i]), OverlayView.COL_A, itemStyle(i))}));
-            // RUN PLAN only: the series estimate rides above the hint (pin 3;
-            // hidden for "all" - unlimited runs estimate nothing)
-            long series = catSel == 0 ? IntervalConfig.seriesSeconds(config.intervalSeconds(),
-                    config.delaySeconds(), config.shotCount(), exposureEstSeconds()) : 0;
+            // SESSION only: estimate both finite batches. The human cap-lens
+            // pause is intentionally excluded because its duration is unknown.
+            long series = 0;
+            if (catSel == 0) {
+                series = IntervalConfig.seriesSeconds(config.intervalSeconds(),
+                        config.delaySeconds(), config.shotCount(), exposureEstSeconds());
+                if (config.darkCount() > 0)
+                    series += IntervalConfig.seriesSeconds(config.intervalSeconds(),
+                            config.delaySeconds(), config.darkCount(), exposureEstSeconds());
+            }
             if (series > 0)
                 rows.add(new OverlayView.Row(new OverlayView.Part[]{
-                        new OverlayView.Part("series ~ " + IntervalConfig.fmtHm(series),
+                        new OverlayView.Part("capture ~ " + IntervalConfig.fmtHm(series),
                                 OverlayView.COL_A, OverlayView.STYLE_DIM)}, false, 3));
             // hint + legend pinned to the bottom rows - constant position,
             // detached from the item list above
@@ -932,7 +1032,9 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
         if (f == 1)
             return "EXPOSURE " + exposureStr();
         if (f == 2)
-            return "SHOTS " + config.countStr();
+            return "LIGHTS " + config.countStr();
+        if (f == 14)
+            return "DARKS " + config.darkCountStr();
         if (f == 3)
             return "DELAY " + config.delayStr();
         if (f == 4)
@@ -975,7 +1077,7 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
 
     /** The key legend - carries the help-card discovery since 0.4.0. */
     private String footer() {
-        return (catSel == 2 ? "S2 = ONE SHOT | trash exit" : "S2 start/stop | trash exit")
+        return (catSel == 2 ? "S2 = ONE SHOT | trash exit" : "S2 starts session | trash exit")
                 + " | hold ENTER = help";
     }
 
@@ -1001,7 +1103,9 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
         if (f == 2)
             return config.countIsCustom()
                     ? "ENTER edits - 1 to 9999, trash cancels"
-                    : "LEFT/RIGHT step - CUSTOM + all at the end";
+                    : "LEFT/RIGHT step - CUSTOM is the final slot";
+        if (f == 14)
+            return "LEFT/RIGHT dark-frame count - OFF skips";
         if (f == 3)
             return "LEFT/RIGHT delay before the first shot";
         if (f == 4)
@@ -1044,12 +1148,12 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
                     "BULB, ENTER opens a m/s editor for the",
                     "duration (5 s - 59 min 59 s) - the",
                     "camera exposes until the app ends it."},
-            { // 2 count
-                    "SHOTS",
-                    "Frames per run: 5-600 in 5-shot steps,",
+            { // 2 light count
+                    "LIGHTS",
+                    "Sky frames: 5-600 in 5-shot steps,",
                     "then CUSTOM - ENTER opens a four-digit",
-                    "editor (1-9999) - then 'all', which runs",
-                    "until stopped. LEFT/RIGHT walks the list."},
+                    "editor (1-9999). A finite count lets the",
+                    "app verify every light before darks."},
             { // 3 delay
                     "DELAY",
                     "Wait before the FIRST shot only.",
@@ -1087,14 +1191,14 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
                     "hunting a bug."},
             { // 9 version
                     "VERSION",
-                    "The build of Intervalometer that is",
+                    "The Astro Session build that is",
                     "installed; also shown in the run HUD",
                     "and the end-of-run summary.",
                     "Display only - nothing to adjust."},
-            { // 10 RUN PLAN tab
-                    "RUN PLAN",
-                    "The run itself: INTERVAL between shot",
-                    "starts, how many SHOTS, and the DELAY",
+            { // 10 SESSION tab
+                    "SESSION",
+                    "The capture plan: INTERVAL between shot",
+                    "starts, LIGHTS, DARKS and the DELAY",
                     "before the first one. DOWN opens the",
                     "items; LEFT/RIGHT walks, ENTER on a",
                     "CUSTOM slot edits it. The series line",
@@ -1117,7 +1221,13 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
                     "POWER SAVING: runs start dark,",
                     "any key wakes a 5 s HUD. DEBUG: the",
                     "verbose session log, arms live.",
-                    "VERSION: the installed build."}};
+                    "VERSION: the installed build."},
+            { // 14 dark count
+                    "DARKS",
+                    "Calibration frames captured after lights.",
+                    "Keep ISO and exposure unchanged, cap the",
+                    "lens, then press S2 at the prompt.",
+                    "OFF ends the session after the light run."}};
 
     /** Help card index: the item's field id, or 10 + cat at the tab level. */
     private int helpIndex() {
@@ -1199,7 +1309,7 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
     private boolean tryOpenEditor() {
         if (!expanded || itemSel < 0)
             return false;
-        if (catSel == 0) { // RUN PLAN: the CUSTOM interval and count slots
+        if (catSel == 0) { // SESSION: the CUSTOM interval and light-count slots
             if (itemSel == 0 && config.intervalIsCustom()) {
                 editorMode = EDIT_INTERVAL;
                 int t = config.intervalSeconds();
@@ -1480,6 +1590,8 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
             adjustExposure(dir);
         else if (f == 2)
             config.adjustCount(dir);
+        else if (f == 14)
+            config.adjustDarkCount(dir);
         else if (f == 7)
             config.adjustPwr(); // ON/OFF toggle - same in both directions
         else if (f == 8) {
@@ -1826,6 +1938,25 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
         Logger.info("apo restored");
     }
 
+    /** Keep the camera awake across light capture, the cap-lens prompt and dark capture. */
+    private void protectSession() {
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        apoOff();
+        sessionProtectionActive = true;
+        handler.removeCallbacks(apoHeartbeat);
+        handler.postDelayed(apoHeartbeat, APO_REFRESH_MS / 2);
+    }
+
+    /** Restore normal camera power behavior only when the whole session is over or abandoned. */
+    private void releaseSessionProtection() {
+        handler.removeCallbacks(apoHeartbeat);
+        if (!sessionProtectionActive)
+            return;
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        apoRestore();
+        sessionProtectionActive = false;
+    }
+
     // --- power-saving run mode (0.3.0, PWR config field) ---
 
     /**
@@ -1881,7 +2012,8 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
     private void powerEnd() {
         handler.removeCallbacks(powerSleep);
         powerAwake = false;
-        wakePress = false;
+        // Preserve wakePress until the physical key-up. The final engine tick
+        // can end power mode between a wake-only S2 down and its release.
         powerRun = false; // the ending gap + summary behave like a normal run from here
         DisplayManager dm = getDisplayManager();
         if (dm != null) {
@@ -1918,6 +2050,14 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
         wakePress = true; // this press's release must stay inert (S2 abort / trash exit)
         Logger.info("wake gate: key consumed - HUD on"); // G1 evidence: a key reached the app in the dark
         powerWake();
+        return true;
+    }
+
+    /** Consume the release of whichever key woke a sleeping power-mode HUD. */
+    private boolean wakeReleaseGate() {
+        if (!wakePress)
+            return false;
+        wakePress = false;
         return true;
     }
 
@@ -1959,12 +2099,11 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
 
     /** The wake HUD: taken/planned from the engine, battery %, storage estimate. */
     private void showPowerHud() {
-        int planShots = config.shotCount();
-        String plan = planShots > 0 ? "/" + planShots : "/all";
+        String plan = "/" + runTargetShots;
         String card = powerStorageLine();
         overlayView.setLines(new String[]{
-                "Intervalometer v" + version + " - RUNNING (PWR)",
-                "shot " + shotsTaken + plan + " | +" + IntervalEngine.mmss(runElapsedMs)
+                "Astro Session v" + version + " - " + runFrameLabel + " (PWR)",
+                runFrameLabel.toLowerCase(Locale.US) + " " + shotsTaken + plan + " | +" + IntervalEngine.mmss(runElapsedMs)
                         + (bulbShotMs > 0 ? " | Bulb " + (bulbShotMs / 1000) + " s" : ""),
                 "battery " + batteryPercent() + "%" + (card == null ? "" : " | " + card)});
     }
@@ -2098,6 +2237,26 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
         return true;
     }
 
+    @Override
+    protected boolean onUpKeyUp() {
+        return wakeReleaseGate();
+    }
+
+    @Override
+    protected boolean onDownKeyUp() {
+        return wakeReleaseGate();
+    }
+
+    @Override
+    protected boolean onLeftKeyUp() {
+        return wakeReleaseGate();
+    }
+
+    @Override
+    protected boolean onRightKeyUp() {
+        return wakeReleaseGate();
+    }
+
     /**
      * ENTER (0.4.0, tap extended 0.4.0c): hold it on any item (or tab) for
      * its help card; the card stays open after the release - any key press
@@ -2128,6 +2287,8 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
 
     @Override
     protected boolean onEnterKeyUp() {
+        if (wakeReleaseGate())
+            return true;
         if (helpUpGate())
             return true; // release of the press that closed the card
         enterHeld = false; // released early - cancel the pending open
@@ -2148,16 +2309,27 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
             return true; // mid-run S2 down is ignored - the abort happens on its release (also in the gap / while a capture stores)
         }
         if (summaryShown) {
-            summaryShown = false;
-            runEnding = false;
-            showConfig();
+            if (session != null && session.phase() == AstroSessionWorkflow.Phase.DARKS_PROMPT) {
+                s2Exempt = true;
+                if (startDarkRun()) {
+                    summaryShown = false;
+                    runEnding = false;
+                } else {
+                    s2Exempt = false; // keep the dark prompt retryable
+                }
+            } else {
+                summaryShown = false;
+                runEnding = false;
+                session = null;
+                showConfig();
+            }
             return true;
         }
         s2Exempt = true; // the firing press's own release is exempt from the abort read (0.2.15)
         if (catSel == 2)
             shotNow(); // SINGLE SHOT tab: ONE capture at the current exposure, stay in config
         else
-            startRun();
+            startNewSession();
         return true;
     }
 
@@ -2173,21 +2345,19 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
      */
     @Override
     protected boolean onShutterKeyUp() {
+        if (wakeReleaseGate())
+            return true;
         if (helpUpGate())
             return true; // release of the press that closed the help card
         if (editorMode != EDIT_NONE)
             return true; // release of the inert S2 press inside the editor
         if (powerRun && !powerAwake)
-            return true; // release of a wake press after a re-sleep - nothing to abort
-        if (wakePress) {
-            wakePress = false; // the S2 that woke the HUD - exempt from the abort read
-            return true;
-        }
+            return true; // release after the HUD slept again - nothing to abort
         boolean fired = s2Exempt; // this up ends the press that fired the current capture/run
         s2Exempt = false;
         if (camera == null)
             return true;
-        boolean shooting = stillT0 != 0 || (engine != null && engine.isRunning());
+        boolean shooting = stillT0 != 0 || (engine != null && engine.isRunning()) || runEnding;
         if (!fired && shooting) {
             abortByS2();
             return true;
@@ -2203,28 +2373,43 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
         return true;
     }
 
-    /**
-     * The S2 abort (0.2.15): quit an in-flight capture now - the same release
-     * the per-frame cycle schedules (cancelTakePicture, or cancelExposure at
-     * the bulb duration), just not at +2.5 s / bulb seconds - and stop a
-     * running engine at its current stage. Stored shots stay; the summary
-     * prints like after a trash stop (singles carry no summary - no run
-     * bookkeeping). If a quit capture stores anyway, the late store just logs.
-     */
-    private void abortByS2() {
-        if (stillT0 != 0) {
-            handler.removeCallbacks(shutterRelease);
-            handler.removeCallbacks(bulbRelease);
-            handler.removeCallbacks(inFlightCap);
-            stillT0 = 0; // we stop waiting for the store
+    /** Ends the active exposure/capture and disarms every per-frame callback. */
+    private void cancelActiveCapture(boolean resumeAfter, String source) {
+        if (stillT0 == 0 && !captureFence.hasActiveCapture())
+            return;
+        captureFence.abandon(SystemClock.elapsedRealtime(), STALE_STORE_QUARANTINE_MS);
+        handler.removeCallbacks(shutterRelease);
+        handler.removeCallbacks(bulbRelease);
+        handler.removeCallbacks(inFlightCap);
+        if (camera != null) {
             if (bulbShotMs > 0) {
-                bulbRelease.run(); // cancelExposure ends the exposure; cancelTakePicture + preview follow
-                Logger.info("S2 abort: bulb exposure quit early");
-            } else {
-                shutterRelease.run(); // cancelTakePicture + resume preview
-                Logger.info("S2 abort: capture quit early");
+                try {
+                    camera.cancelExposure();
+                } catch (Throwable t) {
+                    Logger.error(source + " cancelExposure: " + t);
+                }
+            }
+            try {
+                camera.cancelTakePicture();
+            } catch (Throwable t) {
+                Logger.error(source + " cancelTakePicture: " + t);
             }
         }
+        stillT0 = 0;
+        if (resumeAfter && !powerRun)
+            resumePreview();
+        Logger.info(source + ": active capture cancelled");
+    }
+
+    private void requestSessionAbort() {
+        if (session != null && session.isCapturing() && !session.abortRequested())
+            session.requestAbort();
+    }
+
+    /** Abort the active batch, including the final-write gap after engine completion. */
+    private void abortByS2() {
+        requestSessionAbort();
+        cancelActiveCapture(true, "S2 abort");
         if (engine != null && engine.isRunning()) {
             engine.stop(IntervalEngine.REASON_ABORTED); // the summary path, same as the trash stop
             runEnding = true; // keys stay held until the summary prints, like after a trash stop
@@ -2244,6 +2429,7 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
             return true;
         }
         if (engine != null && engine.isRunning()) {
+            requestSessionAbort();
             engine.stop(IntervalEngine.REASON_ABORTED); // trash stops the run, stays in app
             runEnding = true; // this trash's key-up must not exit before the summary prints
             return true;
@@ -2255,6 +2441,8 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
 
     @Override
     protected boolean onDeleteKeyUp() {
+        if (wakeReleaseGate())
+            return true;
         if (helpUpGate())
             return true; // release of the press that closed the help card
         if (editorUpSwallow) {
@@ -2262,11 +2450,7 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
             return true;
         }
         if (powerRun && !powerAwake)
-            return true; // release of a wake press - must not exit
-        if (wakePress) {
-            wakePress = false; // the trash that woke the HUD - its release stays inert
-            return true;
-        }
+            return true; // release after the HUD slept again - nothing to abort
         if (runEnding)
             return true; // the stop happened on key-down - the summary still has to print
         if (stillT0 != 0)
@@ -2278,6 +2462,10 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
     protected boolean onFocusKeyDown() {
         if (powerWakeGate())
             return true; // PWR asleep: S1 wakes first
+        if (summaryShown || runEnding) {
+            focusReleaseSwallow = true;
+            return true; // especially DARKS_PROMPT: never refocus after the light run
+        }
         if (helpGate())
             return true; // help card open: this press only closes it
         if (editorMode != EDIT_NONE)
@@ -2292,8 +2480,16 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
 
     @Override
     protected boolean onFocusKeyUp() {
+        if (wakeReleaseGate())
+            return true;
+        if (focusReleaseSwallow) {
+            focusReleaseSwallow = false;
+            return true;
+        }
         if (helpUpGate())
             return true; // release of the press that closed the help card
+        if (summaryShown || runEnding)
+            return true;
         if (editorMode != EDIT_NONE)
             return true; // release of the inert S1 press inside the editor
         if (powerRun)
@@ -2305,12 +2501,56 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
         return true;
     }
 
-    /** Arms a run from the current config selection. */
-    private void startRun() {
+    /** Starts a new guided session with lights first. */
+    private void startNewSession() {
+        if (camera == null) {
+            Logger.error("cannot start session: camera not open");
+            showCameraFail();
+            s2Exempt = false;
+            return;
+        }
+        int lights = config.shotCount();
+        if (lights <= 0) {
+            overlayView.setLines(new String[]{
+                    "FINITE LIGHT COUNT REQUIRED",
+                    "guided light/dark sessions need a positive count",
+                    "S2 returns | choose a LIGHTS count"});
+            summaryShown = true;
+            s2Exempt = false;
+            return;
+        }
+        session = new AstroSessionWorkflow(lights, config.darkCount());
+        runTargetShots = session.beginLights();
+        runFrameLabel = session.currentFrameLabel();
+        Logger.info("astro session start: lights " + lights + ", darks " + config.darkCount());
+        startRunBatch();
+    }
+
+    /** Starts the dark batch after the user has capped the lens. */
+    private boolean startDarkRun() {
+        if (session == null || session.phase() != AstroSessionWorkflow.Phase.DARKS_PROMPT) {
+            Logger.error("cannot start darks: no dark prompt is active");
+            return false;
+        }
+        if (camera == null) {
+            Logger.error("cannot start darks: camera not open");
+            showCameraFail();
+            return false;
+        }
+        runTargetShots = session.beginDarks();
+        runFrameLabel = session.currentFrameLabel();
+        Logger.info("dark-frame stage start: " + runTargetShots + " frames; exposure settings unchanged");
+        startRunBatch();
+        return true;
+    }
+
+    /** Arms one light or dark batch using the current camera exposure. */
+    private void startRunBatch() {
         if (camera == null) {
             Logger.error("cannot start: camera not open");
             return;
         }
+        captureFence.beginBatch();
         stored = 0;
         capSum = 0;
         capMax = 0;
@@ -2319,28 +2559,26 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
         summaryShown = false;
         runEnding = false;
         consecutiveFwRejects = 0;
-        settleBulbCrossing(); // 0.4.0f: never freeze bulbShotMs off an unconfirmed border claim
-        bulbShotMs = bulbPos ? config.bulbSeconds() * 1000L : 0; // frozen per run - config changes mid-run do not apply
+        settleBulbCrossing();
+        bulbShotMs = bulbPos ? config.bulbSeconds() * 1000L : 0;
         Logger.info("exposure: " + exposureStr() + ", F " + fStr() + ", ISO " + isoStr() + (bulbShotMs > 0
                 ? " - bulb, app ends exposure via cancelExposure"
                 : " - camera timed"));
         long series = IntervalConfig.seriesSeconds(config.intervalSeconds(), config.delaySeconds(),
-                config.shotCount(), exposureEstSeconds());
-        Logger.info("plan: " + config.countStr() + " shots @ " + config.intervalStr()
-                + ", delay " + config.delayStr() + (series > 0
-                ? ", series ~ " + IntervalConfig.fmtHm(series)
-                : ", no series estimate (unlimited)"));
-        powerRun = config.pwr(); // frozen per run, like bulbShotMs
+                runTargetShots, exposureEstSeconds());
+        Logger.info("plan: " + runFrameLabel.toLowerCase(Locale.US) + " " + runTargetShots + " @ "
+                + config.intervalStr() + ", delay " + config.delayStr() + (series > 0
+                ? ", series ~ " + IntervalConfig.fmtHm(series) : ""));
+        powerRun = config.pwr();
         powerAwake = false;
         wakePress = false;
         shotsTaken = 0;
         runElapsedMs = 0;
         if (powerRun)
-            powerEnter(); // live view off, panel off, review cancelled (0.3.0)
+            powerEnter();
         engine = new IntervalEngine(config.intervalSeconds() * 1000L,
-                config.delaySeconds() * 1000L, config.shotCount(), engineListener);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        apoOff();
+                config.delaySeconds() * 1000L, runTargetShots, engineListener);
+        protectSession();
         engine.start();
     }
 
@@ -2362,6 +2600,7 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
             Logger.info("shot now skipped - capture in flight");
             return;
         }
+        captureFence.beginBatch();
         settleBulbCrossing(); // 0.4.0f: never freeze bulbShotMs off an unconfirmed border claim
         bulbShotMs = bulbPos ? config.bulbSeconds() * 1000L : 0;
         Logger.info("shot now: exposure " + exposureStr() + ", F " + fStr() + (bulbShotMs > 0

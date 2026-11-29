@@ -1,97 +1,122 @@
-# Intervalometer for Sony cameras (PlayMemories Camera Apps)
+# A6000 Astro Session
 
-A free, open-source built-in intervalometer for the Sony Alpha 7 II
-(ILCE-7M2) and other cameras on Sony's PlayMemories Camera Apps (PMCA)
-platform. These cameras ship no native interval shooting - only the paid,
-closed Time-lapse app - so this fills the gap: a fixed-grid timed-still
-engine that writes JPEGs straight to the card, with a per-shot session log
-for drift and failure analysis.
+A guided astrophotography capture app that runs directly on Sony PlayMemories
+Camera Apps (PMCA) bodies. The first target is the Sony **ILCE-6000 / a6000
+running firmware 3.21**.
 
-**Status: 0.4.0e** (2026-11-15). Built and verified entirely on an A7 II
-across many tagged on-camera test rounds; the current UI is a config grid +
-dropdown menu with help cards and value editors. Other PMCA-era cameras
-share the same Scalar platform, but are untested - reports welcome.
+> [!WARNING]
+> This is pre-alpha software built on reverse-engineered, undocumented camera
+> APIs. The APK builds and the session logic is unit-tested, but this fork has
+> **not yet been installed or field-tested on the a6000**. Do not install it on
+> a camera containing irreplaceable images. CI artifacts are debug-signed test
+> builds, not stable releases, and may not upgrade cleanly between workflow runs.
 
-## Features
+## Current milestone
 
-- **Fixed-grid engine** - one shot per grid slot; late shots fire and log
-  their delta, slots are never skipped, an in-flight capture holds the grid,
-  and trash stops the run with an on-screen summary.
-- **Full exposure control** - shutter from the camera's stock timed list
-  plus one custom long exposure, true Bulb (with a self-verifying exit that
-  re-arms on firmware timeout), ISO walked from the camera's supported list,
-  and aperture via the iris-unlock wrapper - every write read-back verified.
-- **Power-saving runs** - the run starts dark (live view stopped, screen
-  blank); any key wakes a 5 s HUD with taken/planned counts and battery.
-- **In-camera UI** - persisted config grid (survives restarts and power
-  cycles), dropdown menus with a help card on every item, value editors
-  (ENTER saves, trash cancels), Shot-now single capture, count ladder
-  5-600 + unlimited.
-- **Session log** - every shot, delta, exposure echo, watchdog trip and
-  failure lands in `/sdcard/INTVL/LOG.TXT` (pull it with
-  `adb pull /sdcard/INTVL/LOG.TXT`); a persisted DEBUG flag toggled in-app
-  adds verbose forensics for troubleshooting.
+The first usable slice guides one capture session through:
 
-## Install on the camera (PMCA-RE)
+1. configure interval, light-frame count, dark-frame count and start delay;
+2. capture the light frames with the existing fixed-grid engine;
+3. wait for the final card write;
+4. prompt the photographer to cap the lens without changing exposure or ISO;
+5. capture the dark frames;
+6. show separate light, dark and total stored-frame counts.
 
-[PMCA-RE](https://github.com/ma1co/Sony-PMCA-RE) is a free, open-source
-desktop tool (Windows/macOS) that installs APKs on Sony's Android-based
-cameras over USB. No Sony developer account or signing needed - the camera
-accepts debug and release certificates alike.
+The app retains the upstream intervalometer's timed/BULB exposure controls,
+ISO and aperture controls, busy-camera hold, power-saving mode, logging and
+single-shot test action.
 
-1. Download `Intervalometer-<version>.apk` from
-   [Releases](../../releases/latest).
-2. Download `pmca-console` (or `pmca-gui`) for your OS from the
-   [PMCA-RE releases](https://github.com/ma1co/Sony-PMCA-RE/releases).
-3. Connect the camera to the PC via USB (its normal mass-storage/MTP mode,
-   which Windows handles out of the box) and switch it on.
-4. Test the connection, then install the APK:
+## Status
 
-        pmca-console info
-        pmca-console install -f Intervalometer-<version>.apk
+- [x] Reproducible Android build on JDK 17 / SDK 34
+- [x] Unique app ID, so it can coexist with the upstream Intervalometer
+- [x] Unit-tested light → dark → complete workflow
+- [x] Configurable dark-frame count, including `OFF`
+- [x] Guided on-camera light/dark prompts
+- [x] Missing/aborted frames stop the workflow instead of claiming completion
+- [x] Capture-generation fence rejects stale/duplicate store callbacks
+- [x] Camera-awake heartbeat continues through the cap-lens prompt
+- [x] Lint, dependency checksums and Gradle wrapper validation in CI
+- [ ] Install and launch on the a6000
+- [ ] Verify 10 RAW light frames reach the card
+- [ ] Verify the light-to-dark transition on camera
+- [ ] Verify 30-second and timed BULB sequences
+- [ ] Add per-session CSV manifest with `LIGHT` / `DARK` labels
+- [ ] Add a6000-specific card-write fallback if the store callback lacks filenames
+- [ ] Add focus magnification, night-view enhancement and histogram tools
 
-   (`-f` installs a local APK file; `pmca-console install -i` instead picks
-   interactively from the app list, and `pmca-gui` has an *Install app* tab
-   for the same. For a downloaded APK, `-f` is the direct route.)
-5. Launch Intervalometer from the camera's application list.
+## Camera controls
 
-Alternative: **adb over Wi-Fi**, if your camera has it enabled:
-`adb connect <camera-ip>:5555`, then
-`adb install -r Intervalometer-<version>.apk`.
+The camera has no touchscreen. Use:
 
-Operation is key-only (PMCA-era cameras have no touchscreen): the config grid
-edits with UP/DOWN/LEFT/RIGHT + ENTER, S1/S2 arm and fire, trash stops a run.
+- `LEFT` / `RIGHT`: select a category or change a value
+- `DOWN`: open and move through category items
+- `UP`: move back toward the category bar
+- `ENTER`: edit custom values; hold for help
+- `S1`: autofocus while live view is active
+- `S2`: start the light run, then start darks at the prompt
+- `TRASH`: stop a run or exit
 
-## Build from source
+After an abandoned capture, the next shot may wait up to 30 seconds while the
+app quarantines late firmware store callbacks. This is deliberate: a stale
+callback must never be counted as a frame in the next batch.
 
-- JDK 17 and an Android SDK (compileSdk 34); Gradle wrapper 8.9 and AGP
-  8.5.2 come with the repo.
-- The OpenMemories framework and the Sony Scalar API stubs are **vendored**
-  under [`intervalometer/third_party/OpenMemories-Framework/`](intervalometer/third_party/OpenMemories-Framework)
-  with build files patched for modern Gradle/JDK (a pristine upstream
-  checkout does not build), so a fresh clone needs nothing else.
+The sky exposures are the **light frames**. Darks are captured afterward with
+the lens capped and the same exposure and ISO. Turn the camera's Long Exposure
+NR off before a session; otherwise the camera performs its own equally long
+dark exposure after each light and blocks the next frame.
 
-        cd intervalometer
-        ./gradlew assembleDebug        # gradlew.bat on Windows
-        # -> app/build/outputs/apk/debug/Intervalometer-<version>.apk
+## Build
 
-min/target SDK is API 10 (Gingerbread-era firmware), no AndroidX.
+Requirements:
 
-## Documentation
+- JDK 17
+- Android SDK platform 34 and build-tools 34.0.0
 
-- [`docs/DEVNOTES.md`](docs/DEVNOTES.md) - engineering notes: measured
-  device facts, the verified Scalar SDK surface, session-log format, and
-  the full per-version history.
+```sh
+cd intervalometer
+./gradlew test lintDebug assembleDebug
+```
 
-## Credits & third-party
+Output:
 
-- [ma1co/OpenMemories-Framework](https://github.com/ma1co/OpenMemories-Framework)
-  - the framework and Scalar stubs this is built on (vendored under
-  `third_party/`, MIT).
-- [ma1co/Sony-PMCA-RE](https://github.com/ma1co/Sony-PMCA-RE) - APK
-  sideloading for PMCA-era cameras.
+```text
+app/build/outputs/apk/debug/AstroSession-0.1.0-alpha.1.apk
+```
+
+The app deliberately targets API 10 behavior and avoids AndroidX for PMCA
+compatibility. That target is not the firmware version: the tested upstream
+Sony runtime reported Android 4.1.2 (API 16). Sony Scalar API stubs and the
+OpenMemories Framework are vendored under `intervalometer/third_party/`.
+
+## Installing for a camera test
+
+Installation uses [Sony-PMCA-RE](https://github.com/ma1co/Sony-PMCA-RE) over
+USB. Treat installation as a deliberate test step, not part of the normal
+build:
+
+```sh
+pmca-console info
+pmca-console install -f app/build/outputs/apk/debug/AstroSession-0.1.0-alpha.1.apk
+```
+
+The package ID is `com.kgschultz.astrosession`, so it does not replace the
+upstream `com.jpc.intervalometer` app. Logs are written to
+`/sdcard/ASTROSESSION/LOG.TXT`.
+
+## Project provenance
+
+This project is a derivative of
+[CheeseCube312/Sony-PMCA-Intervalometer](https://github.com/CheeseCube312/Sony-PMCA-Intervalometer),
+which supplied the field-tested interval engine, PMCA camera integration,
+exposure controls and legacy Android build. GitHub retains the complete fork
+history. See [NOTICE.md](NOTICE.md) for attribution.
+
+The first a6000 hardware test is intentionally a gate: the project will not
+claim a6000 compatibility until exact file counts and logs have been checked
+on the real camera. The reproducible procedure is in
+[`docs/A6000-HARDWARE-TEST.md`](docs/A6000-HARDWARE-TEST.md).
 
 ## License
 
-[MIT](LICENSE) (c) 2026 JPC. The vendored
-`third_party/OpenMemories-Framework` code remains MIT (c) 2016 ma1co.
+MIT. The original copyright notices and third-party licenses are retained.

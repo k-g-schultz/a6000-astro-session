@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <!-- PMCA firmware requires the API-10 target behavior. Raising targetSdk
+         changes platform semantics on the camera and is not a Play upload goal. -->
+    <issue id="ExpiredTargetSdkVersion" severity="ignore" />
+    <!-- The standalone FrameLayout is intentional: the activity installs this
+         camera preview/overlay pair directly with setContentView. -->
+    <issue id="MergeRootFrame" severity="ignore" />
+</lint>
