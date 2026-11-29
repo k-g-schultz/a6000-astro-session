@@ -50,6 +50,7 @@ Settings: 5 lights, 5 darks, 5-second interval.
 - [ ] S2 abort during initial delay returns an aborted summary.
 - [ ] S2 abort during an exposure safely ends the capture.
 - [ ] S2 abort during the final-write gap does not report completion.
+- [ ] A new run waits through the 30-second stale-store quarantine after abort.
 - [ ] TRASH during a run stops at the current stage.
 - [ ] Leaving the app during a run ends any BULB exposure and releases the camera.
 - [ ] Re-entering the app after a pause starts from a clean config screen.

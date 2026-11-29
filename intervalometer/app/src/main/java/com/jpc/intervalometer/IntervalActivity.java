@@ -281,7 +281,18 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
     private static final long SUMMARY_DELAY_MS = 4000; // last store lands ~3 s after run end; wait for it
     private static final long INFLIGHT_CAP_MS = 90000; // timed shots: give up on a capture that never stores
     private static final long WATCH_MARGIN_MS = 30000; // bulb shots: store + slack after the exposure ends
+    private static final long STALE_STORE_QUARANTINE_MS = 30000;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final CaptureFence captureFence = new CaptureFence();
+    private final Runnable apoHeartbeat = new Runnable() {
+        @Override
+        public void run() {
+            if (!sessionProtectionActive)
+                return;
+            apoOff();
+            handler.postDelayed(this, APO_REFRESH_MS / 2);
+        }
+    };
     private Runnable summaryTask; // set per finished run, cancelled on pause
     private long summaryDeadline; // elapsedRealtime until which the summary waits out the last capture
     private final Runnable shutterRelease = new Runnable() {
@@ -340,9 +351,12 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
         @Override
         public void run() {
             if (stillT0 != 0) {
+                long now = SystemClock.elapsedRealtime();
+                captureFence.abandon(now, STALE_STORE_QUARANTINE_MS);
                 stillT0 = 0;
                 Logger.info("capture still in flight after " + (inFlightCapMs / 1000)
-                        + " s - giving up on it (not stored)");
+                        + " s - giving up on it; late stores fenced for "
+                        + (STALE_STORE_QUARANTINE_MS / 1000) + " s");
             }
         }
     };
@@ -363,13 +377,19 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
         if (camera == null)
             return false;
         boolean bulb = bulbShotMs > 0;
+        long startedAt = SystemClock.elapsedRealtime();
+        if (!captureFence.canCapture(startedAt)) {
+            Logger.info("capture held: waiting for the active/abandoned store fence");
+            return false;
+        }
+        long captureGeneration = captureFence.beginCapture(startedAt);
         try {
             // PWR runs (G2): takePicture must fire with the preview still dead -
             // restarting it between shots would erase the mode's savings. Normal
             // runs keep the safety net (takePicture needs a live preview).
             if (!powerRun || !POWER_SKIP_RESUME)
                 resumePreview();
-            stillT0 = SystemClock.elapsedRealtime();
+            stillT0 = startedAt;
             inFlightCapMs = bulb ? bulbShotMs + WATCH_MARGIN_MS : INFLIGHT_CAP_MS;
             camera.getNormalCamera().takePicture(null, null, null);
             if (bulb) {
@@ -383,6 +403,7 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
             handler.postDelayed(inFlightCap, inFlightCapMs); // never-storing capture watchdog
             return true;
         } catch (Throwable t) {
+            captureFence.reject(captureGeneration);
             stillT0 = 0;
             handler.removeCallbacks(shutterRelease);
             handler.removeCallbacks(bulbRelease);
@@ -423,7 +444,8 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
 
         @Override
         public boolean canShoot() {
-            return stillT0 == 0; // engine holds slots while a capture is in flight
+            long now = SystemClock.elapsedRealtime();
+            return stillT0 == 0 && captureFence.canCapture(now);
         }
 
         @Override
@@ -600,28 +622,37 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
                 final String filename = info == null ? null : info.FileName;
                 final int fileNo = info == null ? -1 : info.FileNo;
                 final long completedAt = SystemClock.elapsedRealtime();
-                // Sony may invoke this listener off the main looper. Serialize all
-                // capture counters with the summary task, and clear stillT0 only
-                // after stored/capture statistics are committed.
+                final CaptureFence.CallbackToken callback = captureFence.snapshotCallback(result);
+                // Sony may invoke this listener off the main looper. Snapshot the
+                // capture/batch generation there, then validate and mutate only on
+                // the main looper with summaryTask.
                 handler.post(new Runnable() {
                     @Override
                     public void run() {
+                        if (!captureFence.accepts(callback)) {
+                            Logger.info("still: ignored stale/duplicate store callback - seq " + result);
+                            return;
+                        }
                         long startedAt = stillT0;
-                        long ms = startedAt == 0 ? -1 : completedAt - startedAt;
+                        if (startedAt == 0) {
+                            captureFence.abandon(completedAt, STALE_STORE_QUARANTINE_MS);
+                            Logger.error("still: active callback had no capture timestamp - seq " + result);
+                            return;
+                        }
+                        long ms = completedAt - startedAt;
                         String f = directory == null ? "null"
                                 : directory + "/" + filename + " (FileNo " + fileNo + ")";
                         if (directory != null)
                             lastStoredFile = new File(directory, filename);
                         Logger.info("still: storeImage done - seq " + result + ", " + ms + " ms, " + f
                                 + ", battery " + batteryPercent() + "% - file untouched");
-                        if (ms >= 0) {
-                            handler.removeCallbacks(inFlightCap);
-                            stored++;
-                            capSum += ms;
-                            capN++;
-                            if (ms > capMax)
-                                capMax = ms;
-                        }
+                        handler.removeCallbacks(inFlightCap);
+                        stored++;
+                        capSum += ms;
+                        capN++;
+                        if (ms > capMax)
+                            capMax = ms;
+                        captureFence.complete(callback);
                         stillT0 = 0; // volatile publish: counters above are now safe for summaryTask
                         if (summaryShown)
                             Logger.info("late store after summary: stored count now " + stored);
@@ -791,6 +822,8 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
         handler.removeCallbacks(apertureUnlockRestore);
         handler.removeCallbacks(bulbExitConfirm);
         handler.removeCallbacks(bulbEnterConfirm);
+        handler.removeCallbacks(menuCollapse);
+        handler.removeCallbacks(helpShow);
         if (summaryTask != null) {
             handler.removeCallbacks(summaryTask);
             summaryTask = null;
@@ -805,8 +838,13 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
         runEnding = false;
         summaryShown = false;
         s2Exempt = false;
+        enterHeld = false;
+        helpMode = false;
+        helpUpSwallow = false;
         editorMode = EDIT_NONE;
         editorUpSwallow = false;
+        bulbExitPendingAt = 0;
+        bulbEnterPendingAt = 0;
         if (powerRun)
             powerEnd();
         powerRun = false;
@@ -1905,10 +1943,13 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         apoOff();
         sessionProtectionActive = true;
+        handler.removeCallbacks(apoHeartbeat);
+        handler.postDelayed(apoHeartbeat, APO_REFRESH_MS / 2);
     }
 
     /** Restore normal camera power behavior only when the whole session is over or abandoned. */
     private void releaseSessionProtection() {
+        handler.removeCallbacks(apoHeartbeat);
         if (!sessionProtectionActive)
             return;
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -1971,7 +2012,8 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
     private void powerEnd() {
         handler.removeCallbacks(powerSleep);
         powerAwake = false;
-        wakePress = false;
+        // Preserve wakePress until the physical key-up. The final engine tick
+        // can end power mode between a wake-only S2 down and its release.
         powerRun = false; // the ending gap + summary behave like a normal run from here
         DisplayManager dm = getDisplayManager();
         if (dm != null) {
@@ -2333,8 +2375,9 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
 
     /** Ends the active exposure/capture and disarms every per-frame callback. */
     private void cancelActiveCapture(boolean resumeAfter, String source) {
-        if (stillT0 == 0)
+        if (stillT0 == 0 && !captureFence.hasActiveCapture())
             return;
+        captureFence.abandon(SystemClock.elapsedRealtime(), STALE_STORE_QUARANTINE_MS);
         handler.removeCallbacks(shutterRelease);
         handler.removeCallbacks(bulbRelease);
         handler.removeCallbacks(inFlightCap);
@@ -2507,6 +2550,7 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
             Logger.error("cannot start: camera not open");
             return;
         }
+        captureFence.beginBatch();
         stored = 0;
         capSum = 0;
         capMax = 0;
@@ -2556,6 +2600,7 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
             Logger.info("shot now skipped - capture in flight");
             return;
         }
+        captureFence.beginBatch();
         settleBulbCrossing(); // 0.4.0f: never freeze bulbShotMs off an unconfirmed border claim
         bulbShotMs = bulbPos ? config.bulbSeconds() * 1000L : 0;
         Logger.info("shot now: exposure " + exposureStr() + ", F " + fStr() + (bulbShotMs > 0

@@ -34,6 +34,8 @@ single-shot test action.
 - [x] Configurable dark-frame count, including `OFF`
 - [x] Guided on-camera light/dark prompts
 - [x] Missing/aborted frames stop the workflow instead of claiming completion
+- [x] Capture-generation fence rejects stale/duplicate store callbacks
+- [x] Camera-awake heartbeat continues through the cap-lens prompt
 - [x] Lint, dependency checksums and Gradle wrapper validation in CI
 - [ ] Install and launch on the a6000
 - [ ] Verify 10 RAW light frames reach the card
@@ -54,6 +56,10 @@ The camera has no touchscreen. Use:
 - `S1`: autofocus while live view is active
 - `S2`: start the light run, then start darks at the prompt
 - `TRASH`: stop a run or exit
+
+After an abandoned capture, the next shot may wait up to 30 seconds while the
+app quarantines late firmware store callbacks. This is deliberate: a stale
+callback must never be counted as a frame in the next batch.
 
 The sky exposures are the **light frames**. Darks are captured afterward with
 the lens capped and the same exposure and ISO. Turn the camera's Long Exposure
