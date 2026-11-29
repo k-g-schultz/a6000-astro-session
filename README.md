@@ -41,7 +41,7 @@ single-shot test action.
 - [ ] Verify 10 RAW light frames reach the card
 - [ ] Verify the light-to-dark transition on camera
 - [ ] Verify 30-second and timed BULB sequences
-- [ ] Add per-session CSV manifest with `LIGHT` / `DARK` labels
+- [x] Incremental per-session CSV manifest with `LIGHT` / `DARK` labels
 - [ ] Add a6000-specific card-write fallback if the store callback lacks filenames
 - [ ] Add focus magnification, night-view enhancement and histogram tools
 
@@ -60,6 +60,15 @@ The camera has no touchscreen. Use:
 After an abandoned capture, the next shot may wait up to 30 seconds while the
 app quarantines late firmware store callbacks. This is deliberate: a stale
 callback must never be counted as a frame in the next batch.
+
+## Session manifests
+
+Each guided session creates `/sdcard/ASTROSESSION/SESSION-<timestamp>.csv`.
+Rows are flushed and synced immediately and include frame type/number, target count,
+stored/cancelled/timeout status, fire time, store latency and sequence,
+filename when the firmware supplies it, and the displayed exposure/ISO/F
+values. Event rows mark light completion, dark start, final completion, abort,
+or abandonment. The app never renames or moves image files.
 
 The sky exposures are the **light frames**. Darks are captured afterward with
 the lens capped and the same exposure and ISO. Turn the camera's Long Exposure

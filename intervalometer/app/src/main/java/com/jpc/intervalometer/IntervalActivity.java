@@ -215,11 +215,39 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
     // run state
     private IntervalEngine engine;
     private AstroSessionWorkflow session;
+    private SessionManifest manifest;
+    private PendingFrame pendingFrame;
     private int runTargetShots;
     private String runFrameLabel = "LIGHTS";
     private boolean pausing;
     private boolean sessionProtectionActive;
     private boolean focusReleaseSwallow;
+
+    private static final class PendingFrame {
+        final long captureGeneration;
+        final String frameType;
+        final int frameNumber;
+        final int plannedFrames;
+        final long fireEpochMs;
+        final long fireElapsedMs;
+        final String exposure;
+        final String iso;
+        final String aperture;
+
+        PendingFrame(long captureGeneration, String frameType, int frameNumber,
+                     int plannedFrames, long fireEpochMs, long fireElapsedMs,
+                     String exposure, String iso, String aperture) {
+            this.captureGeneration = captureGeneration;
+            this.frameType = frameType;
+            this.frameNumber = frameNumber;
+            this.plannedFrames = plannedFrames;
+            this.fireEpochMs = fireEpochMs;
+            this.fireElapsedMs = fireElapsedMs;
+            this.exposure = exposure;
+            this.iso = iso;
+            this.aperture = aperture;
+        }
+    }
     private volatile boolean summaryShown;
     /** Run over, summary not printed yet - the write-hold gap owns the keys (0.2.7). */
     private volatile boolean runEnding;
@@ -352,6 +380,9 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
         public void run() {
             if (stillT0 != 0) {
                 long now = SystemClock.elapsedRealtime();
+                long delay = pendingFrame == null ? -1 : now - pendingFrame.fireElapsedMs;
+                recordCurrentPending("TIMEOUT", delay, -1, null,
+                        "store callback exceeded watchdog");
                 captureFence.abandon(now, STALE_STORE_QUARANTINE_MS);
                 stillT0 = 0;
                 Logger.info("capture still in flight after " + (inFlightCapMs / 1000)
@@ -373,7 +404,7 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
      * bookkeeping - the run's consecutive-reject abort, a log line for
      * singles.
      */
-    private boolean fireCapture() {
+    private boolean fireCapture(int frameNumber, String frameType) {
         if (camera == null)
             return false;
         boolean bulb = bulbShotMs > 0;
@@ -383,6 +414,11 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
             return false;
         }
         long captureGeneration = captureFence.beginCapture(startedAt);
+        if (manifest != null && frameNumber > 0) {
+            pendingFrame = new PendingFrame(captureGeneration, frameType, frameNumber,
+                    runTargetShots, System.currentTimeMillis(), startedAt,
+                    exposureStr(), isoStr(), fStr());
+        }
         try {
             // PWR runs (G2): takePicture must fire with the preview still dead -
             // restarting it between shots would erase the mode's savings. Normal
@@ -404,6 +440,8 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
             return true;
         } catch (Throwable t) {
             captureFence.reject(captureGeneration);
+            recordPendingFrame(captureGeneration, "REJECTED", -1, -1, null,
+                    t.getClass().getSimpleName());
             stillT0 = 0;
             handler.removeCallbacks(shutterRelease);
             handler.removeCallbacks(bulbRelease);
@@ -418,12 +456,76 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
         return capN > 0 ? ", capture avg " + (capSum / capN) + " ms, max " + capMax + " ms" : "";
     }
 
+    private String currentManifestFrameType() {
+        return "DARKS".equals(runFrameLabel) ? "DARK" : "LIGHT";
+    }
+
+    private void startManifest(int lights, int darks) {
+        manifest = null;
+        pendingFrame = null;
+        try {
+            File directory = new File(android.os.Environment.getExternalStorageDirectory(), Logger.LOG_DIR);
+            manifest = SessionManifest.create(directory, System.currentTimeMillis());
+            manifest.appendEvent("SESSION_START", "lights=" + lights + "; darks=" + darks,
+                    System.currentTimeMillis());
+            Logger.info("manifest: " + manifest.file().getAbsolutePath());
+        } catch (Exception e) {
+            manifest = null;
+            Logger.error("manifest start failed: " + e);
+        }
+    }
+
+    private void manifestEvent(String status, String details) {
+        SessionManifest current = manifest;
+        if (current == null)
+            return;
+        try {
+            current.appendEvent(status, details, System.currentTimeMillis());
+        } catch (Exception e) {
+            Logger.error("manifest event failed; disabling manifest: " + e);
+            manifest = null;
+        }
+    }
+
+    private void finishManifest(String status, String details) {
+        manifestEvent(status, details);
+        manifest = null;
+        pendingFrame = null;
+    }
+
+    private void recordPendingFrame(long captureGeneration, String status, long storeDelayMs,
+                                    int storeSequence, String filename, String details) {
+        PendingFrame frame = pendingFrame;
+        if (frame == null || frame.captureGeneration != captureGeneration)
+            return;
+        pendingFrame = null;
+        SessionManifest current = manifest;
+        if (current == null)
+            return;
+        try {
+            current.appendFrame(frame.frameType, frame.frameNumber, frame.plannedFrames,
+                    status, frame.fireEpochMs, storeDelayMs, storeSequence, filename,
+                    frame.exposure, frame.iso, frame.aperture, details);
+        } catch (Exception e) {
+            Logger.error("manifest frame failed; disabling manifest: " + e);
+            manifest = null;
+        }
+    }
+
+    private void recordCurrentPending(String status, long storeDelayMs,
+                                      int storeSequence, String filename, String details) {
+        PendingFrame frame = pendingFrame;
+        if (frame != null)
+            recordPendingFrame(frame.captureGeneration, status, storeDelayMs,
+                    storeSequence, filename, details);
+    }
+
     /** The engine callback set, wired to this activity's camera + overlay. */
     private final IntervalEngine.Listener engineListener = new IntervalEngine.Listener() {
         @Override
         public void onShoot(int n) {
             shotsTaken = n; // mirrored for the PWR wake HUD
-            if (fireCapture()) {
+            if (fireCapture(n, currentManifestFrameType())) {
                 consecutiveFwRejects = 0; // command accepted - a never-store is NOT a rejection (watchdog's case)
                 return;
             }
@@ -506,11 +608,13 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
                             + shotsFired + " fired" + capStats());
                     session.finishRun(reason == IntervalEngine.REASON_DONE, shotsFired, stored);
                     if (session.phase() == AstroSessionWorkflow.Phase.DARKS_PROMPT) {
+                        manifestEvent("LIGHTS_COMPLETE", "stored=" + stored + "; fired=" + shotsFired);
                         overlayView.setLines(new String[]{
                                 "LIGHTS COMPLETE: " + stored + "/" + shotsFired + " stored",
                                 "cap the lens - keep ISO, exposure and focus",
                                 "S2 starts " + config.darkCount() + " darks | trash exits"});
                     } else if (session.phase() == AstroSessionWorkflow.Phase.COMPLETE) {
+                        finishManifest("SESSION_COMPLETE", "total_stored=" + session.totalFramesStored());
                         releaseSessionProtection();
                         overlayView.setLines(new String[]{
                                 "ASTRO SESSION COMPLETE",
@@ -521,6 +625,10 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
                         releaseSessionProtection();
                         String outcome = session.phase() == AstroSessionWorkflow.Phase.FAILED
                                 ? "INCOMPLETE" : "ABORTED";
+                        finishManifest("SESSION_" + outcome,
+                                "stored=" + stored + "; fired=" + shotsFired
+                                        + "; expected=" + runTargetShots
+                                        + "; engine_reason=" + IntervalEngine.reasonName(reason));
                         overlayView.setLines(new String[]{
                                 "SESSION " + outcome,
                                 runFrameLabel.toLowerCase(Locale.US) + " stored " + stored + "/" + shotsFired
@@ -635,14 +743,19 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
                         }
                         long startedAt = stillT0;
                         if (startedAt == 0) {
+                            recordPendingFrame(callback.captureGeneration, "INCONSISTENT", -1,
+                                    result, null, "active callback had no capture timestamp");
                             captureFence.abandon(completedAt, STALE_STORE_QUARANTINE_MS);
                             Logger.error("still: active callback had no capture timestamp - seq " + result);
                             return;
                         }
                         long ms = completedAt - startedAt;
-                        String f = directory == null ? "null"
-                                : directory + "/" + filename + " (FileNo " + fileNo + ")";
-                        if (directory != null)
+                        String storedName = SessionManifest.storePath(directory, filename);
+                        String f = storedName.length() == 0
+                                ? "filename unavailable (FileNo " + fileNo + ")"
+                                : storedName + " (FileNo " + fileNo + ")";
+                        if (directory != null && directory.length() > 0
+                                && filename != null && filename.length() > 0)
                             lastStoredFile = new File(directory, filename);
                         Logger.info("still: storeImage done - seq " + result + ", " + ms + " ms, " + f
                                 + ", battery " + batteryPercent() + "% - file untouched");
@@ -654,6 +767,8 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
                             capMax = ms;
                         captureFence.complete(callback);
                         stillT0 = 0; // volatile publish: counters above are now safe for summaryTask
+                        recordPendingFrame(callback.captureGeneration, "STORED", ms,
+                                result, storedName, "");
                         if (summaryShown)
                             Logger.info("late store after summary: stored count now " + stored);
                     }
@@ -833,6 +948,11 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
             session.finishRun(false, fired, stored);
             Logger.info("pause: active " + runFrameLabel.toLowerCase(Locale.US)
                     + " batch marked aborted at " + stored + "/" + fired + " stored");
+        }
+        if (manifest != null) {
+            String status = session != null && session.phase() == AstroSessionWorkflow.Phase.DARKS_PROMPT
+                    ? "SESSION_ABANDONED" : "SESSION_ABORTED";
+            finishManifest(status, "activity paused; stored=" + stored);
         }
         releaseSessionProtection();
         runEnding = false;
@@ -2377,7 +2497,10 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
     private void cancelActiveCapture(boolean resumeAfter, String source) {
         if (stillT0 == 0 && !captureFence.hasActiveCapture())
             return;
-        captureFence.abandon(SystemClock.elapsedRealtime(), STALE_STORE_QUARANTINE_MS);
+        long cancelledAt = SystemClock.elapsedRealtime();
+        long delay = pendingFrame == null ? -1 : cancelledAt - pendingFrame.fireElapsedMs;
+        recordCurrentPending("CANCELLED", delay, -1, null, source);
+        captureFence.abandon(cancelledAt, STALE_STORE_QUARANTINE_MS);
         handler.removeCallbacks(shutterRelease);
         handler.removeCallbacks(bulbRelease);
         handler.removeCallbacks(inFlightCap);
@@ -2520,6 +2643,7 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
             return;
         }
         session = new AstroSessionWorkflow(lights, config.darkCount());
+        startManifest(lights, config.darkCount());
         runTargetShots = session.beginLights();
         runFrameLabel = session.currentFrameLabel();
         Logger.info("astro session start: lights " + lights + ", darks " + config.darkCount());
@@ -2539,6 +2663,7 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
         }
         runTargetShots = session.beginDarks();
         runFrameLabel = session.currentFrameLabel();
+        manifestEvent("DARKS_START", "planned=" + runTargetShots);
         Logger.info("dark-frame stage start: " + runTargetShots + " frames; exposure settings unchanged");
         startRunBatch();
         return true;
@@ -2551,6 +2676,7 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
             return;
         }
         captureFence.beginBatch();
+        pendingFrame = null;
         stored = 0;
         capSum = 0;
         capMax = 0;
@@ -2606,7 +2732,7 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
         Logger.info("shot now: exposure " + exposureStr() + ", F " + fStr() + (bulbShotMs > 0
                 ? " - bulb, app ends exposure via cancelExposure"
                 : " - camera timed"));
-        if (!fireCapture())
+        if (!fireCapture(0, "SINGLE"))
             Logger.error("shot now: capture rejected"); // the stack is in fireCapture's line
         showConfig(); // config screen stays up - the hint reflects any state change (bulb exit/confirm)
     }
