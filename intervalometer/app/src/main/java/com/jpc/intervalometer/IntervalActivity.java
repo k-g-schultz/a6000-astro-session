@@ -469,7 +469,7 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
             manifest.appendEvent("SESSION_START", "lights=" + lights + "; darks=" + darks,
                     System.currentTimeMillis());
             Logger.info("manifest: " + manifest.file().getAbsolutePath());
-        } catch (IOException e) {
+        } catch (Exception e) {
             manifest = null;
             Logger.error("manifest start failed: " + e);
         }
@@ -481,7 +481,7 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
             return;
         try {
             current.appendEvent(status, details, System.currentTimeMillis());
-        } catch (IOException e) {
+        } catch (Exception e) {
             Logger.error("manifest event failed; disabling manifest: " + e);
             manifest = null;
         }
@@ -506,7 +506,7 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
             current.appendFrame(frame.frameType, frame.frameNumber, frame.plannedFrames,
                     status, frame.fireEpochMs, storeDelayMs, storeSequence, filename,
                     frame.exposure, frame.iso, frame.aperture, details);
-        } catch (IOException e) {
+        } catch (Exception e) {
             Logger.error("manifest frame failed; disabling manifest: " + e);
             manifest = null;
         }
@@ -627,7 +627,8 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
                                 ? "INCOMPLETE" : "ABORTED";
                         finishManifest("SESSION_" + outcome,
                                 "stored=" + stored + "; fired=" + shotsFired
-                                        + "; expected=" + runTargetShots);
+                                        + "; expected=" + runTargetShots
+                                        + "; engine_reason=" + IntervalEngine.reasonName(reason));
                         overlayView.setLines(new String[]{
                                 "SESSION " + outcome,
                                 runFrameLabel.toLowerCase(Locale.US) + " stored " + stored + "/" + shotsFired
@@ -749,9 +750,12 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
                             return;
                         }
                         long ms = completedAt - startedAt;
-                        String f = directory == null ? "null"
-                                : directory + "/" + filename + " (FileNo " + fileNo + ")";
-                        if (directory != null)
+                        String storedName = SessionManifest.storePath(directory, filename);
+                        String f = storedName.length() == 0
+                                ? "filename unavailable (FileNo " + fileNo + ")"
+                                : storedName + " (FileNo " + fileNo + ")";
+                        if (directory != null && directory.length() > 0
+                                && filename != null && filename.length() > 0)
                             lastStoredFile = new File(directory, filename);
                         Logger.info("still: storeImage done - seq " + result + ", " + ms + " ms, " + f
                                 + ", battery " + batteryPercent() + "% - file untouched");
@@ -763,7 +767,6 @@ public class IntervalActivity extends BaseActivity implements SurfaceHolder.Call
                             capMax = ms;
                         captureFence.complete(callback);
                         stillT0 = 0; // volatile publish: counters above are now safe for summaryTask
-                        String storedName = directory == null ? filename : directory + "/" + filename;
                         recordPendingFrame(callback.captureGeneration, "STORED", ms,
                                 result, storedName, "");
                         if (summaryShown)

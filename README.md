@@ -64,7 +64,7 @@ callback must never be counted as a frame in the next batch.
 ## Session manifests
 
 Each guided session creates `/sdcard/ASTROSESSION/SESSION-<timestamp>.csv`.
-Rows are flushed immediately and include frame type/number, target count,
+Rows are flushed and synced immediately and include frame type/number, target count,
 stored/cancelled/timeout status, fire time, store latency and sequence,
 filename when the firmware supplies it, and the displayed exposure/ISO/F
 values. Event rows mark light completion, dark start, final completion, abort,

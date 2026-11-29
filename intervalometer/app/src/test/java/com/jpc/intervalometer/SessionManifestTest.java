@@ -40,6 +40,15 @@ public class SessionManifestTest {
     }
 
     @Test
+    public void partialStoreMetadataProducesBlankOrFilenameOnlyPath() {
+        assertEquals("", SessionManifest.storePath("/DCIM/100MSDCF", null));
+        assertEquals("", SessionManifest.storePath(null, null));
+        assertEquals("DSC00001.ARW", SessionManifest.storePath(null, "DSC00001.ARW"));
+        assertEquals(new File("/DCIM/100MSDCF", "DSC00001.ARW").getPath(),
+                SessionManifest.storePath("/DCIM/100MSDCF", "DSC00001.ARW"));
+    }
+
+    @Test
     public void sameSecondSessionsUseDistinctFilesAndIds() throws Exception {
         File dir = Files.createTempDirectory("astro-manifest-collision").toFile();
 

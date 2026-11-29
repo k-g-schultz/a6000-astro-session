@@ -69,12 +69,13 @@ final class SessionManifest {
     }
 
     private void writeLine(String line, boolean append) throws IOException {
-        BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(
-                new FileOutputStream(file, append), "UTF-8"));
+        FileOutputStream stream = new FileOutputStream(file, append);
+        BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(stream, "UTF-8"));
         try {
             writer.write(line);
             writer.newLine();
             writer.flush();
+            stream.getFD().sync();
         } finally {
             writer.close();
         }
@@ -97,5 +98,13 @@ final class SessionManifest {
         if (clean.indexOf(',') < 0 && clean.indexOf('"') < 0)
             return clean;
         return '"' + clean.replace("\"", "\"\"") + '"';
+    }
+
+    static String storePath(String directory, String filename) {
+        if (filename == null || filename.length() == 0)
+            return "";
+        if (directory == null || directory.length() == 0)
+            return filename;
+        return new File(directory, filename).getPath();
     }
 }
