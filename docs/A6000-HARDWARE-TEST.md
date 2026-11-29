@@ -44,6 +44,8 @@ Settings: 5 lights, 5 darks, 5-second interval.
 - [ ] After capping the lens, S2 starts the dark batch without changing exposure.
 - [ ] Exactly five additional RAW files are written.
 - [ ] Final summary reports lights `5/5`, darks `5/5`, total `10`.
+- [ ] One session CSV contains five `LIGHT`, five `DARK`, and a completion event.
+- [ ] Every stored row maps to the correct card file, or filename is explicitly blank.
 
 ## Round 4 — abort and lifecycle safety
 
